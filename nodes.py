@@ -1,4 +1,4 @@
-"""Nodes do ComfyUI: Prepare Grid -> Edit Grid (fal ou modelo local) -> Apply To Video e/ou Export Sprites / Atlas."""
+"""Nodes do ComfyUI: Prepare Grid -> Edit Grid (Atlas Cloud ou modelo local) -> Apply To Video e/ou Export Sprites / Atlas."""
 import json
 
 import numpy as np
@@ -69,35 +69,35 @@ class VisemirPrepareGrid:
 
 
 class VisemirEditGrid:
-    """Edita o grid no FLUX 3 (fal) ou só entrega prompt + tamanho exato para rodar num modelo local."""
+    """Edita o grid no GPT Image 2.6 Flare (Atlas Cloud) ou só entrega prompt + tamanho exato para rodar num modelo local."""
     CATEGORY = 'visemir'
     FUNCTION = 'edit'
     RETURN_TYPES = ('IMAGE', 'STRING', 'INT', 'INT')
     RETURN_NAMES = ('edited_grid', 'prompt', 'width', 'height')
-    BACKENDS = ['fal (FLUX 3)', 'local (prompt only)']
+    BACKENDS = ['Atlas Cloud (GPT Image 2.6 Flare)', 'local (prompt only)']
 
     @classmethod
     def INPUT_TYPES(cls):
         return {'required': {
             'grid': ('IMAGE',),
             'backend': (cls.BACKENDS, {'default': cls.BACKENDS[0]}),
-            'fal_api_key': ('STRING', {'default': '', 'tooltip': 'vazio = usa a variável de ambiente FAL_API_KEY'}),
+            'atlas_api_key': ('STRING', {'default': '', 'tooltip': 'vazio = usa a variável de ambiente ATLASCLOUD_API_KEY'}),
             'style': ('STRING', {'default': 'anime', 'tooltip': 'estilo citado no prompt'}),
         }}
 
-    def edit(self, grid, backend, fal_api_key, style):
+    def edit(self, grid, backend, atlas_api_key, style):
         def go():
             g = frame_np(grid, 0); prompt = core.build_prompt(style)
             if backend == self.BACKENDS[1]:
                 # local: devolve o grid original + prompt + tamanho (múltiplos de 16) para o latente
                 return (grid[:1], prompt, g.shape[1], g.shape[0])
-            out = core.fal_edit(g, prompt, fal_api_key)
+            out = core.atlas_edit(g, prompt, None, atlas_api_key)
             return (to_tensor([out]), prompt, out.shape[1], out.shape[0])
         return run(go)
 
 
 class VisemirApplyToVideo:
-    """Recebe o grid editado (fal ou local), extrai as 6 bocas e cola no vídeo inteiro com tracking."""
+    """Recebe o grid editado (Atlas Cloud ou local), extrai as 6 bocas e cola no vídeo inteiro com tracking."""
     CATEGORY = 'visemir'
     FUNCTION = 'apply'
     RETURN_TYPES = ('IMAGE', 'IMAGE', 'MASK', 'IMAGE', 'STRING')
@@ -200,7 +200,7 @@ NODE_CLASS_MAPPINGS = {
 }
 NODE_DISPLAY_NAME_MAPPINGS = {
     'VisemirPrepareGrid': 'Visemir · Prepare Grid',
-    'VisemirEditGrid': 'Visemir · Edit Grid (fal / local)',
+    'VisemirEditGrid': 'Visemir · Edit Grid (Atlas Cloud / local)',
     'VisemirApplyToVideo': 'Visemir · Apply To Video',
     'VisemirExportSprites': 'Visemir · Export Sprites / Atlas',
 }

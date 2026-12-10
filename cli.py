@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """visemir — 6 visemas (bocas) de um personagem: detecção, geração, máscaras, tracking em vídeo e exportação para engines.
 
-Chaves pelas variáveis de ambiente MOONDREAM_API_KEY e FAL_API_KEY.
+Chaves pelas variáveis de ambiente MOONDREAM_API_KEY e ATLASCLOUD_API_KEY.
 
 Comandos:
   doctor     verifica dependências, ffmpeg e chaves
   detect     acha a boca (boca -> nariz/queixo -> rosto) e a área de recorte
   prepare    só monta o grid + prompt + tamanho (para rodar num modelo de edição local)
-  generate   prepare + FLUX 3 (fal) ou --edited GRID + máscaras + visemas + exportação Phaser/Godot
+  generate   prepare + GPT Image 2.6 Flare (Atlas Cloud) ou --edited GRID + máscaras + visemas + exportação Phaser/Godot
   track      cola os visemas num vídeo com tracking e exporta o atlas com o tracking (pasta <saída>_engine/)
 
 Com --mouth X0,Y0,X1,Y1 (e opcional --face) a boca é informada à mão e o Moondream não é chamado.
@@ -125,8 +125,8 @@ def cmd_doctor(a):
             print(f'  FALTA {pkg}'); ok = False
     print(f'  ok    opencv {cv2.__version__} (ECC com máscara: {"sim" if hasattr(cv2, "findTransformECCWithMask") else "fallback"})')
     print(f'  {"ok   " if shutil.which("ffmpeg") else "aviso"} ffmpeg{"" if shutil.which("ffmpeg") else " (sem ffmpeg: vídeo sai em mp4v e sem áudio)"}')
-    for k in ('MOONDREAM_API_KEY', 'FAL_API_KEY'):
-        has = bool(os.environ.get(k) or (k == 'FAL_API_KEY' and os.environ.get('FAL_KEY')))
+    for k in ('MOONDREAM_API_KEY', 'ATLASCLOUD_API_KEY'):
+        has = bool(os.environ.get(k))
         ok &= has; print(f'  {"ok   " if has else "FALTA"} {k}')
     print('tudo certo.' if ok else 'corrija os itens acima.')
     return 0 if ok else 1
@@ -181,8 +181,8 @@ def cmd_generate(a):
         if p.resolve() != (out / 'grid_out.png').resolve():
             save(out / 'grid_out.png', edited)
     else:
-        log('2/4 gerando bocas no FLUX 3 (fal, ~1 min)...')
-        edited = core.fal_edit(load(out / 'grid_in.png'), prompt)
+        log(f'2/4 gerando bocas no Atlas Cloud ({core.EDIT_MODEL}, ~1-2 min)...')
+        edited = core.atlas_edit(load(out / 'grid_in.png'), prompt, core.build_edit_mask(det))
         save(out / 'grid_out.png', edited)
     log('3/4 extraindo máscaras...')
     visemes = core.make_visemes(ref, edited, det)
@@ -317,7 +317,7 @@ def main(argv=None):
 
     g = sp.add_parser('generate', parents=[loc, sty], help='gera visemas + exportação')
     g.add_argument('input'); g.add_argument('-o', '--output', required=True, help='pasta de saída')
-    g.add_argument('--edited', metavar='PNG', help='grid já editado (modelo local); não chama o fal')
+    g.add_argument('--edited', metavar='PNG', help='grid já editado (modelo local); não chama o Atlas Cloud')
     g.add_argument('--atlas-name', default='visemes_atlas')
     g.add_argument('--godot-res-dir', default='res://', help='pasta do atlas no projeto Godot')
     g.set_defaults(fn=cmd_generate)

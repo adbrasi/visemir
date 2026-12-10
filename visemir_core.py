@@ -1,4 +1,4 @@
-"""Lógica do visemir: detecção da boca, grid de visemas, edição (fal/local), máscaras e tracking planar.
+"""Lógica do visemir: detecção da boca, grid de visemas, edição (Atlas Cloud/local), máscaras e tracking afim.
 
 Todas as imagens aqui são numpy uint8 RGB (H, W, 3). Usado pelo CLI (cli.py) e pelos nodes do ComfyUI (nodes.py).
 """
@@ -20,7 +20,8 @@ NAMES = [n for n, _ in VISEMES]
 REST = 'REST'  # boca original
 DEFAULT_SEQ = 'REST,MBP,A,O,MBP,E,U,A,FV,O,MBP,REST'
 DETECT_MODES = ['auto', 'mouth', 'nose-chin', 'face']
-FLUX_URL = 'https://fal.run/blackforestlabs/flux-3/edit-image'
+ATLAS_URL = 'https://api.atlascloud.ai/api/v1/model'
+EDIT_MODEL = 'openai/gpt-image-2.6-flare/edit'  # aceita máscara: só a boca de cada quadro pode mudar
 MOONDREAM_URL = 'https://api.moondream.ai/v1/detect'
 UA = 'visemir/1.0'
 CELL, LINE = 512, 16  # grid = 1568x1040: múltiplos de 16, direto para latente
@@ -50,13 +51,13 @@ def get_key(explicit, *env_names):
 
 
 def moondream_key(k=None): return get_key(k, 'MOONDREAM_API_KEY')
-def fal_key(k=None): return get_key(k, 'FAL_API_KEY', 'FAL_KEY')
+def atlas_key(k=None): return get_key(k, 'ATLASCLOUD_API_KEY')
 
 
 # ---------------------------------------------------------------- HTTP
 
 def http_json(url, body, headers, timeout=600, retries=3, what='API'):
-    data = json.dumps(body).encode()
+    data = None if body is None else json.dumps(body).encode()  # sem body = GET
     h = {'Content-Type': 'application/json', 'User-Agent': UA, **headers}
     for attempt in range(retries + 1):
         try:
@@ -218,6 +219,13 @@ def crop_of(img, det):
     return img[y0:y0 + s, x0:x0 + s]
 
 
+def edit_ellipse(det, S):
+    """Elipse em volta da boca (centro e raios) num recorte de lado S: só ali a boca pode mudar."""
+    x0, y0, side = det['crop']; k = S / side
+    mx0, my0, mx1, my1 = det['mouth']
+    return ((mx0 + mx1) / 2 - x0) * k, ((my0 + my1) / 2 - y0) * k, 0.31 * S, 0.26 * S
+
+
 def build_grid(img, det):
     """Recorte repetido em 6 quadrados (3x2) separados por linhas brancas. Saída GRID_W x GRID_H."""
     tile = cv2.resize(crop_of(img, det), (CELL, CELL), interpolation=cv2.INTER_LANCZOS4)
@@ -226,6 +234,17 @@ def build_grid(img, det):
         x, y = (i % 3) * (CELL + LINE), (i // 3) * (CELL + LINE)
         g[y:y + CELL, x:x + CELL] = tile
     return g
+
+
+def build_edit_mask(det):
+    """Máscara do grid para o modelo de edição: transparente (editável) só na elipse da boca de cada quadro."""
+    tile = np.full((CELL, CELL), 255, np.uint8)
+    tile[_ellipse(CELL, *edit_ellipse(det, CELL))] = 0
+    a = np.full((GRID_H, GRID_W), 255, np.uint8)
+    for i in range(6):
+        x, y = (i % 3) * (CELL + LINE), (i // 3) * (CELL + LINE)
+        a[y:y + CELL, x:x + CELL] = tile
+    return np.dstack([np.zeros((GRID_H, GRID_W, 3), np.uint8), a])
 
 
 def build_prompt(style='anime'):
@@ -237,15 +256,35 @@ def build_prompt(style='anime'):
             f'Same line art, same colors, same nose, chin, neck and hair, same position in every tile.')
 
 
-def fal_edit(grid, prompt, key=None):
-    r = http_json(FLUX_URL, {'prompt': prompt, 'image_urls': [data_uri(grid)], 'resolution': '1.5k',
-                             'aspect_ratio': '3:2', 'output_format': 'png'},
-                  {'Authorization': 'Key ' + fal_key(key)}, timeout=600, what='FLUX (fal)')
-    try:
-        url = r['images'][0]['url']
-    except (KeyError, IndexError, TypeError):
-        raise VisemirError(f'resposta inesperada do FLUX: {json.dumps(r)[:300]}')
-    return decode_image(http_get(url))
+def atlas_edit(grid, prompt, mask=None, key=None, timeout=900):
+    """Edita o grid no Atlas Cloud (EDIT_MODEL). `mask` RGBA do tamanho do grid: transparente = pode mudar."""
+    h = {'Authorization': 'Bearer ' + atlas_key(key)}
+    body = {'model': EDIT_MODEL, 'prompt': prompt, 'images': [data_uri(grid)],
+            'size': f'{grid.shape[1]}x{grid.shape[0]}', 'output_format': 'png'}
+    if mask is not None:
+        body['mask'] = data_uri(mask)
+    r = http_json(f'{ATLAS_URL}/generateImage', body, h, timeout=120, what='Atlas Cloud')
+    pid = (r.get('data') or {}).get('id')
+    if not pid:
+        raise VisemirError(f'resposta inesperada do Atlas Cloud: {json.dumps(r)[:300]}')
+    log(f'Atlas Cloud: {EDIT_MODEL}, predição {pid}')
+    t0, last = time.time(), None
+    while True:
+        d = http_json(f'{ATLAS_URL}/prediction/{pid}', None, h, timeout=120, what='Atlas Cloud').get('data') or {}
+        st = d.get('status')
+        if st != last:
+            log(f'  {st} ({time.time() - t0:.0f} s)'); last = st
+        if st in ('completed', 'succeeded'):
+            break
+        if st in ('failed', 'canceled', 'cancelled'):
+            raise VisemirError(f'Atlas Cloud: predição {pid} {st}: {d.get("error") or json.dumps(d)[:300]}')
+        if time.time() - t0 > timeout:
+            raise VisemirError(f'Atlas Cloud: predição {pid} passou de {timeout} s')
+        time.sleep(2)
+    out = (d.get('outputs') or [None])[0]
+    if not out:
+        raise VisemirError(f'Atlas Cloud: predição {pid} sem imagem: {json.dumps(d)[:300]}')
+    return decode_image(base64.b64decode(out.split(',', 1)[1]) if out.startswith('data:') else http_get(out))
 
 
 def split_grid(g):
@@ -283,7 +322,7 @@ def make_visemes(ref, grid_out, det):
     refc = crop_of(ref, det); refa = refc.astype(np.float32)
     mx0, my0, mx1, my1 = det['mouth']; MX, MY = (mx0 + mx1) / 2 - x0, (my0 + my1) / 2 - y0
     k = S / 384  # parâmetros calibrados num recorte de 384px
-    roi = _ellipse(S, MX, MY, 0.31 * S, 0.26 * S)
+    roi = _ellipse(S, *edit_ellipse(det, S))
     mouth0 = _ellipse(S, MX, MY, (mx1 - mx0) / 2 * 1.15 + 2, (my1 - my0) / 2 * 1.15 + 2)
     r = max(1, round(10 * k)); ker = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1))
     out = []
@@ -339,19 +378,31 @@ def track_roi(det, masks, shape):
     return roi
 
 
+def _to3(A):
+    return np.vstack([np.asarray(A, np.float64)[:2], [0, 0, 1]])
+
+
+def _fit(src, dst, thr):
+    """Afim ref->frame por RANSAC, em 3x3 (ou None)."""
+    A = cv2.estimateAffine2D(src, dst, method=cv2.RANSAC, ransacReprojThreshold=thr)[0]
+    return None if A is None else _to3(A)
+
+
 def _ecc(tpl, img, tpl_mask, H, iters, eps, gauss):
     crit = (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, iters, eps)
+    A = H[:2].astype(np.float32)
     if hasattr(cv2, 'findTransformECCWithMask'):
-        return cv2.findTransformECCWithMask(tpl, img, tpl_mask, np.full_like(img, 255), H.astype(np.float32),
-                                            cv2.MOTION_HOMOGRAPHY, crit, gauss)
-    # OpenCV antigo: a máscara é no frame; projeta a máscara do template com a estimativa atual
-    m = cv2.warpPerspective(tpl_mask, H.astype(np.float64), (img.shape[1], img.shape[0]), flags=cv2.INTER_NEAREST)
-    return cv2.findTransformECC(tpl, img, H.astype(np.float32), cv2.MOTION_HOMOGRAPHY, crit, m, gauss)
+        cc, A = cv2.findTransformECCWithMask(tpl, img, tpl_mask, np.full_like(img, 255), A, cv2.MOTION_AFFINE, crit, gauss)
+    else:  # OpenCV antigo: a máscara é no frame; projeta a máscara do template com a estimativa atual
+        m = cv2.warpAffine(tpl_mask, A, (img.shape[1], img.shape[0]), flags=cv2.INTER_NEAREST)
+        cc, A = cv2.findTransformECC(tpl, img, A, cv2.MOTION_AFFINE, crit, m, gauss)
+    return cc, _to3(A)
 
 
 class Tracker:
-    """Tracker planar (estilo Mocha): KLT prevê, ECC contra a referência refina no subpixel sem drift,
-    SIFT relocaliza na inicialização e quando perde (cortes, saltos)."""
+    """Tracker afim (estilo Mocha): KLT prevê, ECC contra a referência refina no subpixel sem drift,
+    SIFT relocaliza na inicialização e quando perde (cortes, saltos). Afim e não homografia: num rosto pequeno
+    e liso a perspectiva não se mede, e os 2 graus a mais derivam em cisalhamento (o quadro entorta e perde)."""
 
     def __init__(self, ref_gray, roi):
         self.ref = ref_gray; self.roi = roi
@@ -384,7 +435,7 @@ class Tracker:
             return None
         src = cv2.KeyPoint_convert([self.kp[x.queryIdx] for x in good]).reshape(-1, 1, 2)
         dst = cv2.KeyPoint_convert([kp[x.trainIdx] for x in good]).reshape(-1, 1, 2)
-        return cv2.findHomography(src, dst, cv2.RANSAC, 4.0)[0]
+        return _fit(src, dst, 4.0)
 
     def ecc(self, g, H):
         S = np.diag([self.s, self.s, 1.0]); Si = np.linalg.inv(S)
@@ -406,7 +457,7 @@ class Tracker:
             nxt, st, _ = cv2.calcOpticalFlowPyrLK(self.prev, g, self.prev_pts, None, winSize=(21, 21), maxLevel=4)
             st = st.ravel() == 1
             if st.sum() >= 8:
-                Hk = cv2.findHomography(self.pts[st], nxt[st], cv2.RANSAC, 3.0)[0]
+                Hk = _fit(self.pts[st], nxt[st], 3.0)
                 if Hk is not None: H = Hk
         if H is None:
             H = self.relocalize(g)
@@ -459,7 +510,7 @@ def viseme_at(seq, hold, k):
 
 
 def track_all(get_frame, n, ref, ref_index, tracker, progress=None):
-    """Homografias ref->frame para todos os frames: anda para frente a partir do frame de referência e depois para trás."""
+    """Transformações ref->frame (afins, em 3x3) para todos os frames: anda para frente a partir do frame de referência e depois para trás."""
     Hs, ccs = [None] * n, [0.0] * n
     ref_index = min(max(ref_index or 0, 0), n - 1)
     fr = get_frame(ref_index); tracker.reset(init_H(fr, ref))
