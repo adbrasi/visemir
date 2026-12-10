@@ -27,7 +27,6 @@
 - Sem `MOONDREAM_API_KEY` nesta máquina: detecção automática indisponível; usar `--mouth/--face`.
 
 ## Notas
-- Dois editores abertos ao mesmo tempo no mesmo set (duas animações) gravam o mesmo `edit.json`: o último a salvar apaga o que o outro gravou. Abrir uma animação por vez.
 - O deslocamento da boca MBP em `out/hand/set2` (−2; 2,25) foi feito com o tracking antigo, que deslizava: conferir se ainda é necessário.
 - A cor da linha do tempo do editor mostra o quanto o entorno da boca difere da referência (correlação do ECC), não o erro de encaixe: cai sempre que a mão chega perto. Serve para saber onde olhar.
 - "Gerar outra versão" leva de 40 s a 2 min no Atlas Cloud (≈ US$ 0,09).

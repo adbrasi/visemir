@@ -165,6 +165,10 @@ class Project:
         return Hs, ccs, ref_index
 
     def save_state(self):
+        """Grava; os keyframes de outros vídeos vêm do arquivo, que outro editor (outra animação) pode ter mudado."""
+        if self.state_p.is_file():
+            others = json.loads(self.state_p.read_text()).get('videos', {})
+            self.state['videos'] = {**others, self.vid: self.video_state}
         self.state_p.write_text(json.dumps(self.state, indent=1))
 
     def update_state(self, body):
