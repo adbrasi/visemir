@@ -315,6 +315,27 @@ def _ellipse(S, cx, cy, rx, ry):
     return ((xx - cx) / rx) ** 2 + ((yy - cy) / ry) ** 2 < 1
 
 
+def _fill_holes(m):
+    pm = np.pad(m.astype(np.uint8), 1); cv2.floodFill(pm, None, (0, 0), 2)
+    return (pm != 2)[1:-1, 1:-1]
+
+
+def face_region(refc, mouth0, MX, MY):
+    """Pele do rosto em volta da boca (cor da pele colada na boca, conectada a ela, sem buracos). A boca colada
+    fica dentro dela: o contorno do queixo e o cabelo vêm sempre do frame, nunca da referência; senão qualquer
+    diferença entre a mandíbula do frame e a da referência vira um queixo duplicado."""
+    lab = cv2.cvtColor(refc, cv2.COLOR_RGB2LAB).astype(np.float32)
+    S = refc.shape[0]; ry, rx = np.where(mouth0); h, w = np.ptp(ry) / 2, np.ptp(rx) / 2
+    ring = _ellipse(S, MX, MY, w * 1.6, h * 1.6) & ~mouth0
+    skin = np.median(lab[ring], 0)
+    d = lab - skin  # o que separa o rosto (traço, roupa, cabelo) é mais escuro ou de outro tom; luz e blush seguem pele
+    d[..., 0] = np.where(d[..., 0] > 0, 0.3 * d[..., 0], d[..., 0]); d[..., 1] *= 0.35
+    m = ((np.linalg.norm(d, axis=2) < 25) | mouth0).astype(np.uint8)
+    m = cv2.morphologyEx(m, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8)) | mouth0
+    lab_ = cv2.connectedComponents(m)[1]
+    return _fill_holes(lab_ == lab_[int(MY), int(MX)])
+
+
 def make_visemes(ref, grid_out, det):
     """Para cada quadrado: acha a região que mais mudou perto da boca, mantém só a ilha principal e suaviza.
     Devolve lista de 6 dicts: image (frame inteiro com a boca), mask (float 0..1, tamanho do frame), sprite (RGBA do recorte)."""
@@ -325,6 +346,7 @@ def make_visemes(ref, grid_out, det):
     roi = _ellipse(S, *edit_ellipse(det, S))
     mouth0 = _ellipse(S, MX, MY, (mx1 - mx0) / 2 * 1.15 + 2, (my1 - my0) / 2 * 1.15 + 2)
     r = max(1, round(10 * k)); ker = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1))
+    face = face_region(refc, mouth0, MX, MY)
     out = []
     for t in split_grid(grid_out):
         t = cv2.resize(t, (S, S), interpolation=cv2.INTER_LANCZOS4)
@@ -336,8 +358,8 @@ def make_visemes(ref, grid_out, det):
             s = np.bincount(lab.ravel(), weights=d.ravel(), minlength=n); s[0] = 0
             m = (lab == int(s.argmax())).astype(np.uint8)
         m = cv2.dilate(m | mouth0.astype(np.uint8), ker)
-        pm = np.pad(m, 1); cv2.floodFill(pm, None, (0, 0), 2); m = (pm != 2)[1:-1, 1:-1].astype(np.float32)  # tapa buracos
-        a = cv2.GaussianBlur(m * 255, (0, 0), 8 * k)
+        m = _fill_holes(m).astype(np.float32)
+        a = cv2.GaussianBlur(m * 255, (0, 0), 8 * k) * face
         n, lab = cv2.connectedComponents((a >= 1).astype(np.uint8), connectivity=8)
         if n > 2:  # limpeza: tudo que não está conectado à máscara principal sai
             a[lab != lab[np.unravel_index(a.argmax(), a.shape)]] = 0
@@ -368,14 +390,18 @@ def parse_seq(s):
     return seq
 
 
-def track_roi(det, masks, shape):
-    """Região que o tracker segura: o recorte (nariz->pescoço) menos tudo que as bocas tocam."""
+def track_rois(det, masks, shape):
+    """(localizar, alinhar). Localizar: o recorte inteiro sem o que as bocas tocam, com detalhe de sobra para
+    KLT e SIFT acharem o rosto. Alinhar: só o anel em volta da colagem (bochechas, queixo, borda do cabelo), onde
+    o ECC faz o ajuste fino; olhos, franja e mechas soltas mexem por conta própria e puxariam o ajuste para longe
+    do queixo, que é onde um erro aparece."""
     x0, y0, S = det['crop']
-    roi = np.zeros(shape[:2], np.uint8); roi[y0:y0 + S, x0:x0 + S] = 255
+    disk = lambda r: cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1))
     anym = (np.max(masks, 0) > 0.01).astype(np.uint8)
-    r = max(4, S // 40)
-    roi[cv2.dilate(anym, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1))) > 0] = 0
-    return roi
+    locate = np.zeros(shape[:2], np.uint8); locate[y0:y0 + S, x0:x0 + S] = 255
+    locate[cv2.dilate(anym, disk(max(4, S // 40))) > 0] = 0
+    align = locate.copy(); align[cv2.dilate(anym, disk(max(4, round(S * 0.15)))) == 0] = 0
+    return locate, align
 
 
 def _to3(A):
@@ -404,13 +430,13 @@ class Tracker:
     SIFT relocaliza na inicialização e quando perde (cortes, saltos). Afim e não homografia: num rosto pequeno
     e liso a perspectiva não se mede, e os 2 graus a mais derivam em cisalhamento (o quadro entorta e perde)."""
 
-    def __init__(self, ref_gray, roi):
-        self.ref = ref_gray; self.roi = roi
-        self.pts = cv2.goodFeaturesToTrack(ref_gray, 400, 0.01, 6, mask=roi)
+    def __init__(self, ref_gray, locate, align):
+        self.ref = ref_gray; roi = align
+        self.pts = cv2.goodFeaturesToTrack(ref_gray, 400, 0.01, 6, mask=locate)
         if self.pts is None or len(self.pts) < 8:
             raise VisemirError('a região do rosto tem poucos detalhes para rastrear')
         self.sift = cv2.SIFT_create(2000)
-        self.kp, self.des = self.sift.detectAndCompute(ref_gray, roi)
+        self.kp, self.des = self.sift.detectAndCompute(ref_gray, locate)
         ys, xs = np.where(roi > 0)  # ECC só no retângulo da região (bem mais rápido)
         bx0, by0, bx1, by1 = xs.min(), ys.min(), xs.max() + 1, ys.max() + 1
         self.T = np.array([[1, 0, bx0], [0, 1, by0], [0, 0, 1]], np.float64); self.Ti = np.linalg.inv(self.T)
@@ -478,7 +504,7 @@ def gray(rgb): return cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
 
 
 def make_tracker(ref, visemes, det):
-    return Tracker(gray(ref), track_roi(det, [v['mask'] for v in visemes], ref.shape))
+    return Tracker(gray(ref), *track_rois(det, [v['mask'] for v in visemes], ref.shape))
 
 
 def init_H(frame, ref):
