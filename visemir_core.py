@@ -10,11 +10,11 @@ from PIL import Image
 
 VISEMES = [  # (nome, descrição exata para o modelo de imagem)
     ('MBP', 'lips closed together'),
-    ('A',   'mouth wide open, jaw lowered, tongue visible'),
+    ('A',   'mouth wide open, tongue visible'),
     ('E',   'mouth open wide horizontally, upper and lower teeth visible'),
     ('O',   'mouth open in a round O shape'),
-    ('U',   'small round pursed lips'),
-    ('FV',  'upper teeth resting on the lower lip'),
+    ('U',   'lips pushed forward into a small rounded opening'),
+    ('FV',  'upper front teeth pressing on the lower lip, lower lip tucked under them'),
 ]
 NAMES = [n for n, _ in VISEMES]
 REST = 'REST'  # boca original
@@ -220,10 +220,13 @@ def crop_of(img, det):
 
 
 def edit_ellipse(det, S):
-    """Elipse em volta da boca (centro e raios) num recorte de lado S: só ali a boca pode mudar."""
+    """Elipse em volta da boca (centro e raios) num recorte de lado S: só ali a boca pode mudar. Do tamanho da boca
+    (com folga para ela abrir), até um teto pelo recorte: numa boca pequena, uma área maior engole o nariz e o
+    queixo e o modelo os redesenha."""
     x0, y0, side = det['crop']; k = S / side
     mx0, my0, mx1, my1 = det['mouth']
-    return ((mx0 + mx1) / 2 - x0) * k, ((my0 + my1) / 2 - y0) * k, 0.31 * S, 0.26 * S
+    rx, ry = min(2.2 * (mx1 - mx0) / 2 * k, 0.31 * S), min(2.2 * (my1 - my0) / 2 * k, 0.26 * S)
+    return ((mx0 + mx1) / 2 - x0) * k, ((my0 + my1) / 2 - y0) * k, rx, ry
 
 
 def build_grid(img, det):
@@ -247,13 +250,22 @@ def build_edit_mask(det):
     return np.dstack([np.zeros((GRID_H, GRID_W, 3), np.uint8), a])
 
 
+MOUTH_STYLE = ('Each new mouth is no wider than the original mouth and sits where it was, drawn with the same line '
+               'weight and the same flat colors as the face: no lip gloss, no extra shading, no detailed teeth.')
+KEEP = 'Keep the nose, cheeks, jaw line, chin, hair and everything outside the mouth unchanged.'
+
+
 def build_prompt(style='anime'):
     d = [desc for _, desc in VISEMES]
-    return (f'3x2 grid of the same {style} face crop, tiles separated by white lines. Keep the white lines. '
-            f'Change only the mouth in each tile, everything else identical.\n'
-            f'Top row: tile 1 {d[0]}; tile 2 {d[1]}; tile 3 {d[2]}.\n'
-            f'Bottom row: tile 1 {d[3]}; tile 2 {d[4]}; tile 3 {d[5]}.\n'
-            f'Same line art, same colors, same nose, chin, neck and hair, same position in every tile.')
+    return (f'Redraw only the mouth in each tile of this 3x2 grid of the same {style} face, one mouth shape per tile.\n'
+            f'Top row, left to right: {d[0]}; {d[1]}; {d[2]}.\n'
+            f'Bottom row, left to right: {d[3]}; {d[4]}; {d[5]}.\n'
+            f'{MOUTH_STYLE} {KEEP} Keep the white lines between the tiles.')
+
+
+def build_tile_prompt(desc, style='anime', extra=''):
+    """Uma boca só (regerar no editor): `extra` é o ajuste que a pessoa escreveu."""
+    return f'Redraw only the mouth of this {style} face: {desc}. {MOUTH_STYLE} {KEEP} {extra}'.strip()
 
 
 def atlas_edit(grid, prompt, mask=None, key=None, timeout=900):
@@ -336,40 +348,53 @@ def face_region(refc, mouth0, MX, MY):
     return _fill_holes(lab_ == lab_[int(MY), int(MX)])
 
 
-def make_visemes(ref, grid_out, det):
-    """Para cada quadrado: acha a região que mais mudou perto da boca, mantém só a ilha principal e suaviza.
-    Devolve lista de 6 dicts: image (frame inteiro com a boca), mask (float 0..1, tamanho do frame), sprite (RGBA do recorte)."""
+def tile_mask(ref, det, t):
+    """Máscara (float 0..1, recorte SxS) de uma boca gerada `t` (RGB SxS): a região que mais mudou perto da boca,
+    só a ilha principal, sem buracos, suavizada e cortada na pele do rosto."""
     x0, y0, S = det['crop']
     refc = crop_of(ref, det); refa = refc.astype(np.float32)
     mx0, my0, mx1, my1 = det['mouth']; MX, MY = (mx0 + mx1) / 2 - x0, (my0 + my1) / 2 - y0
     k = S / 384  # parâmetros calibrados num recorte de 384px
-    roi = _ellipse(S, *edit_ellipse(det, S))
     mouth0 = _ellipse(S, MX, MY, (mx1 - mx0) / 2 * 1.15 + 2, (my1 - my0) / 2 * 1.15 + 2)
     r = max(1, round(10 * k)); ker = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1))
-    face = face_region(refc, mouth0, MX, MY)
-    out = []
-    for t in split_grid(grid_out):
-        t = cv2.resize(t, (S, S), interpolation=cv2.INTER_LANCZOS4)
-        d = cv2.GaussianBlur(np.abs(t.astype(np.float32) - refa).max(2), (0, 0), 2 * k)
-        d[~roi] = 0
-        m = (d > 40).astype(np.uint8)
-        n, lab = cv2.connectedComponents(m, connectivity=8)
-        if n > 1:  # região com a maior mudança acumulada
-            s = np.bincount(lab.ravel(), weights=d.ravel(), minlength=n); s[0] = 0
-            m = (lab == int(s.argmax())).astype(np.uint8)
-        m = cv2.dilate(m | mouth0.astype(np.uint8), ker)
-        m = _fill_holes(m).astype(np.float32)
-        a = cv2.GaussianBlur(m * 255, (0, 0), 8 * k) * face
-        n, lab = cv2.connectedComponents((a >= 1).astype(np.uint8), connectivity=8)
-        if n > 2:  # limpeza: tudo que não está conectado à máscara principal sai
-            a[lab != lab[np.unravel_index(a.argmax(), a.shape)]] = 0
-        a = np.clip(a / 255, 0, 1)
-        full = ref.copy()
-        full[y0:y0 + S, x0:x0 + S] = (t * a[..., None] + refa * (1 - a[..., None])).round().astype(np.uint8)
-        fm = np.zeros(ref.shape[:2], np.float32); fm[y0:y0 + S, x0:x0 + S] = a
-        sprite = np.dstack([t, (a * 255).round().astype(np.uint8)])
-        out.append({'image': full, 'mask': fm, 'sprite': sprite})
-    return out
+    d = cv2.GaussianBlur(np.abs(t.astype(np.float32) - refa).max(2), (0, 0), 2 * k)
+    d[~_ellipse(S, *edit_ellipse(det, S))] = 0
+    m = (d > 40).astype(np.uint8)
+    n, lab = cv2.connectedComponents(m, connectivity=8)
+    if n > 1:  # região com a maior mudança acumulada
+        s = np.bincount(lab.ravel(), weights=d.ravel(), minlength=n); s[0] = 0
+        m = (lab == int(s.argmax())).astype(np.uint8)
+    m = _fill_holes(cv2.dilate(m | mouth0.astype(np.uint8), ker)).astype(np.float32)
+    face = cv2.GaussianBlur(face_region(refc, mouth0, MX, MY).astype(np.float32), (0, 0), 0.7)  # borda sem escada
+    a = cv2.GaussianBlur(m * 255, (0, 0), 8 * k) * face
+    n, lab = cv2.connectedComponents((a >= 1).astype(np.uint8), connectivity=8)
+    if n > 2:  # limpeza: tudo que não está conectado à máscara principal sai
+        a[lab != lab[np.unravel_index(a.argmax(), a.shape)]] = 0
+    return np.clip(a / 255, 0, 1)
+
+
+def viseme_from_parts(ref, det, t, a, offset=(0, 0)):
+    """Boca pronta a partir da imagem do recorte `t` e da máscara `a` (SxS), deslocada `offset` px na referência.
+    Devolve image (frame inteiro com a boca), mask (float 0..1, tamanho do frame), sprite (RGBA do recorte)."""
+    x0, y0, S = det['crop']
+    if any(offset):
+        M = np.float32([[1, 0, offset[0]], [0, 1, offset[1]]])
+        t = cv2.warpAffine(t, M, (S, S), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+        a = cv2.warpAffine(a.astype(np.float32), M, (S, S), flags=cv2.INTER_LINEAR)
+    refa = crop_of(ref, det).astype(np.float32)
+    full = ref.copy()
+    full[y0:y0 + S, x0:x0 + S] = (t * a[..., None] + refa * (1 - a[..., None])).round().astype(np.uint8)
+    fm = np.zeros(ref.shape[:2], np.float32); fm[y0:y0 + S, x0:x0 + S] = a
+    return {'image': full, 'mask': fm, 'sprite': np.dstack([t, (a * 255).round().astype(np.uint8)])}
+
+
+def grid_tiles(grid_out, det):
+    S = det['crop'][2]
+    return [cv2.resize(t, (S, S), interpolation=cv2.INTER_LANCZOS4) for t in split_grid(grid_out)]
+
+
+def make_visemes(ref, grid_out, det):
+    return [viseme_from_parts(ref, det, t, tile_mask(ref, det, t)) for t in grid_tiles(grid_out, det)]
 
 
 def preview_sheet(visemes, det):

@@ -9,6 +9,7 @@ Comandos:
   prepare    só monta o grid + prompt + tamanho (para rodar num modelo de edição local)
   generate   prepare + GPT Image 2.6 Flare (Atlas Cloud) ou --edited GRID + máscaras + visemas + exportação Phaser/Godot
   track      cola os visemas num vídeo com tracking e exporta o atlas com o tracking (pasta <saída>_engine/)
+  edit       abre o editor de pós-produção (posição em keyframes, máscara, gerar de novo, exportar)
 
 Com --mouth X0,Y0,X1,Y1 (e opcional --face) a boca é informada à mão e o Moondream não é chamado.
   demo       cria um vídeo de teste da imagem se mexendo em zigzag
@@ -290,6 +291,11 @@ def engine_export(sd, out_dir, fps, size, Hs, ccs):
     return out_dir / src.name
 
 
+def cmd_edit(a):
+    import editor
+    editor.serve(a.set, a.video, a.port, not a.no_browser)
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(prog='visemir', description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sp = p.add_subparsers(dest='cmd', required=True)
@@ -331,6 +337,13 @@ def main(argv=None):
     t.add_argument('--debug', action='store_true', help='mostra o tracking lado a lado')
     t.add_argument('--gt', help=argparse.SUPPRESS)
     t.set_defaults(fn=cmd_track)
+
+    e = sp.add_parser('edit', help='editor de pós-produção no navegador')
+    e.add_argument('set', help='pasta criada pelo generate')
+    e.add_argument('--video', help='vídeo a editar (padrão: o que gerou o set)')
+    e.add_argument('--port', type=int, default=8765)
+    e.add_argument('--no-browser', action='store_true', help='não abre o navegador sozinho')
+    e.set_defaults(fn=cmd_edit)
 
     m = sp.add_parser('demo', help='vídeo de teste em zigzag')
     m.add_argument('input'); m.add_argument('-o', '--output', required=True)

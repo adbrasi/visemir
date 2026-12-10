@@ -1,0 +1,111 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<title>visemir · editor</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <div class="brand">visemir <span>editor</span></div>
+  <div id="setPath" class="muted mono"></div>
+  <div class="spacer"></div>
+  <div id="saveStatus" class="muted">carregando…</div>
+  <label class="check"><input type="checkbox" id="exportVideo" checked> com vídeo</label>
+  <button id="exportBtn" class="primary">Exportar</button>
+</header>
+
+<aside>
+  <h2>Bocas</h2>
+  <button class="mouth" data-name="ALL">
+    <span class="thumb all">◎</span>
+    <span class="label"><b>Todas</b><small>correção do tracking, em keyframes</small></span>
+  </button>
+  <div id="mouthList"></div>
+</aside>
+
+<main>
+  <canvas id="view"></canvas>
+  <div id="hud" class="mono"></div>
+  <div id="viewTools">
+    <button id="fitFace" title="Zoom no rosto (F)">Rosto</button>
+    <button id="fitAll" title="Vídeo inteiro (G)">Vídeo</button>
+    <button id="showOrig" title="Segure O para ver o original">Original</button>
+  </div>
+  <div id="busy" hidden><div class="spinner"></div><span id="busyText"></span></div>
+</main>
+
+<section id="inspector">
+  <div class="group">
+    <div class="seg" id="modeSeg">
+      <button data-mode="move" class="on" title="Mover a boca (M alterna)">Posição</button>
+      <button data-mode="mask" title="Pintar a máscara (M alterna)">Máscara</button>
+    </div>
+  </div>
+
+  <div class="group" id="posGroup">
+    <h3 id="posTitle">Posição</h3>
+    <p class="hint" id="posHint"></p>
+    <div class="row">
+      <label>X <input type="number" id="dx" step="0.25"></label>
+      <label>Y <input type="number" id="dy" step="0.25"></label>
+    </div>
+    <div class="row" id="keyRow">
+      <button id="prevKey" title="Keyframe anterior">◀◆</button>
+      <button id="toggleKey" title="Adicionar ou remover keyframe neste frame (K)">◆ Keyframe</button>
+      <button id="nextKey" title="Próximo keyframe">◆▶</button>
+    </div>
+    <div class="row"><button id="resetPos">Zerar</button></div>
+  </div>
+
+  <div class="group" id="maskGroup" hidden>
+    <h3>Máscara</h3>
+    <p class="hint">Pinte onde a boca nova aparece; apague onde deve ficar o vídeo original.</p>
+    <div class="seg" id="brushSeg">
+      <button data-brush="paint" class="on" title="Pintar (B)">Pintar</button>
+      <button data-brush="erase" title="Apagar (E)">Apagar</button>
+    </div>
+    <label class="slider">Pincel <input type="range" id="brushSize" min="1" max="24" step="0.5" value="4"><span id="brushSizeVal"></span></label>
+    <label class="slider">Dureza <input type="range" id="brushHard" min="0" max="1" step="0.05" value="0.5"><span id="brushHardVal"></span></label>
+    <div class="row">
+      <button data-op="shrink" title="Tira 1 px da borda">− 1 px</button>
+      <button data-op="grow" title="Põe 1 px na borda">+ 1 px</button>
+      <button data-op="soften" title="Suaviza a borda">Suavizar</button>
+    </div>
+    <div class="row"><button data-op="auto" title="Volta para a máscara calculada">Máscara automática</button></div>
+  </div>
+
+  <div class="group" id="genGroup" hidden>
+    <h3>Versões desta boca</h3>
+    <div id="cands"></div>
+    <textarea id="regenExtra" rows="2" placeholder="Ajuste no pedido (opcional), em inglês. Ex.: smaller, thinner upper lip"></textarea>
+    <button id="regenBtn">Gerar outra versão</button>
+    <p class="hint" id="regenHint"></p>
+  </div>
+
+  <div class="group">
+    <h3>Sequência da prévia</h3>
+    <input type="text" id="seq" class="mono" spellcheck="false">
+    <label class="inline">frames por boca <input type="number" id="hold" min="1" step="1"></label>
+  </div>
+
+  <div class="group" id="exportResult" hidden></div>
+</section>
+
+<footer>
+  <div class="transport">
+    <button id="play" title="Tocar ou pausar (Espaço)" aria-label="Tocar ou pausar">▶</button>
+    <span id="frameLabel" class="mono"></span>
+  </div>
+  <canvas id="timeline"></canvas>
+  <div class="legend muted">
+    <span><i class="sw good"></i>em volta da boca igual à referência</span>
+    <span><i class="sw mid"></i>mudou um pouco</span>
+    <span><i class="sw bad"></i>mudou muito: confira o encaixe</span>
+    <span><i class="kf"></i>keyframe</span>
+    <span class="keys">← → frame · Alt+setas move 0,25 px (Shift: 1 px) · K keyframe · 0–6 boca · O original · Ctrl+Z desfaz</span>
+  </div>
+</footer>
+<script src="app.js"></script>
+</body>
+</html>
