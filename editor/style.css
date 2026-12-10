@@ -30,6 +30,8 @@ header { grid-area: h; display: flex; align-items: center; gap: 12px; padding: 0
 .spacer { flex: 1; }
 #setPath { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 45vw; font-size: 12px; }
 .check { display: flex; align-items: center; gap: 5px; color: var(--muted); cursor: pointer; }
+.group .check { color: var(--text); margin-bottom: 6px; }
+.check input { accent-color: var(--accent); }
 
 aside { grid-area: l; background: var(--panel); border-right: 1px solid var(--line); overflow-y: auto; padding: 10px; }
 h2, h3 { margin: 0 0 8px; font-size: 11px; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); font-weight: 600; }

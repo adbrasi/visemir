@@ -2,8 +2,9 @@
 deixa ajustar posição (keyframes do tracking + deslocamento de cada boca), pintar a máscara, gerar outra versão de
 uma boca e exportar (Phaser, Godot, JSON com tracking, vídeo).
 
-Estado em <set>/edit.json; gerações e máscaras editadas em <set>/edit/; exportações em <set>/exports/<data>/.
-Nada do que o generate gravou é sobrescrito."""
+As bocas (versões, máscaras, deslocamentos) são do personagem e valem para qualquer animação dele; keyframes do
+tracking e o giro são de cada vídeo. Estado em <set>/edit.json; gerações e máscaras editadas em <set>/edit/;
+exportações em <set>/exports/<vídeo>_<data>/. Nada do que o generate gravou é sobrescrito."""
 import io, json, threading, time, webbrowser
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
@@ -56,12 +57,14 @@ class Project:
         self.ed = self.sd / 'edit'; self.ed.mkdir(exist_ok=True)
         self.state_p = self.sd / 'edit.json'
         video = Path(video or self.meta['source']).resolve()
-        self.state = json.loads(self.state_p.read_text()) if self.state_p.is_file() else {}
-        if self.state.get('video') and Path(self.state['video']).resolve() != video:
-            log(f'aviso: edit.json era de {self.state["video"]}; os keyframes do tracking valem para aquele vídeo')
-        self.state = {'video': str(video), 'sequence': core.DEFAULT_SEQ, 'hold': 4, 'style': 'anime',
-                      'keys': [], 'offsets': {n: [0, 0] for n in core.NAMES}, 'active': {n: 0 for n in core.NAMES},
-                      **{k: v for k, v in self.state.items() if k != 'video'}, 'video': str(video)}
+        old = json.loads(self.state_p.read_text()) if self.state_p.is_file() else {}
+        if 'keys' in old:  # edit.json de antes dos vídeos separados: os keyframes eram do vídeo que estava aberto
+            old.setdefault('videos', {})[old.get('video', str(video))] = {'keys': old.pop('keys')}
+        self.state = {'sequence': core.DEFAULT_SEQ, 'hold': 4, 'style': 'anime', 'offsets': {n: [0, 0] for n in core.NAMES},
+                      'active': {n: 0 for n in core.NAMES}, 'videos': {}, **{k: v for k, v in old.items() if k != 'video'}}
+        self.vid = str(video)
+        self.video_state = {'keys': [], 'rotate': True, **self.state['videos'].get(self.vid, {})}
+        self.state['videos'][self.vid] = self.video_state
         self.lock = threading.Lock()
         self._seed_candidates()
         self.src = cli.Source(video)
@@ -166,27 +169,42 @@ class Project:
 
     def update_state(self, body):
         with self.lock:
-            for k in ('keys', 'offsets', 'active', 'sequence', 'hold'):
+            for k in ('offsets', 'active', 'sequence', 'hold'):
                 if k in body:
                     self.state[k] = body[k]
+            for k in ('keys', 'rotate'):
+                if k in body:
+                    self.video_state[k] = body[k]
             core.parse_seq(self.state['sequence'])
             self.save_state()
+        return {'H': self.H_list()}
+
+    def paste_Hs(self):
+        """Transformações da colagem neste vídeo: as do tracking, sem o giro se ele foi desligado."""
+        if self.video_state['rotate']:
+            return self.Hs
+        c = core.mouth_center(self.det['mouth'])
+        return [core.paste_transform(H, c, rotate=False) for H in self.Hs]
+
+    def H_list(self):
+        return [h[:2].ravel().tolist() for h in self.paste_Hs()]
 
     def info(self):
         h, w = self.frames[0].shape[:2]
+        state = {k: v for k, v in self.state.items() if k != 'videos'}
         return {'n': self.src.n, 'fps': self.src.fps, 'size': [w, h], 'det': self.det, 'names': core.NAMES,
                 'rest': core.REST, 'descriptions': dict(core.VISEMES), 'cc_low': core.CC_LOW,
-                'ref_frame': self.ref_index, 'H': [h[:2].ravel().tolist() for h in self.Hs], 'cc': self.ccs,
-                'counts': {n: self.count(n) for n in core.NAMES}, 'state': self.state,
-                'model': core.EDIT_MODEL, 'set': str(self.sd.resolve())}
+                'ref_frame': self.ref_index, 'H': self.H_list(), 'cc': self.ccs,
+                'counts': {n: self.count(n) for n in core.NAMES}, 'state': {**state, **self.video_state},
+                'model': core.EDIT_MODEL, 'set': str(self.sd.resolve()), 'video': Path(self.vid).name}
 
     # ------------------------------------------------------------ exportação
     def corrected(self):
-        g = interp_keys(self.state['keys'], self.src.n)
-        return [H @ T(*g[k]) for k, H in enumerate(self.Hs)]
+        g = interp_keys(self.video_state['keys'], self.src.n)
+        return [H @ T(*g[k]) for k, H in enumerate(self.paste_Hs())]
 
     def export(self, video=True):
-        out = self.sd / 'exports' / time.strftime('%Y%m%d_%H%M%S')
+        out = self.sd / 'exports' / f'{Path(self.vid).stem}_{time.strftime("%Y%m%d_%H%M%S")}'
         vis = self.visemes()
         files, _ = core.export_files(self.ref, vis, self.det)
         Hs = self.corrected(); h, w = self.frames[0].shape[:2]
@@ -229,7 +247,7 @@ def make_handler(proj):
                 if method == 'GET' and parts == ['api', 'info']:
                     return self.send(200, proj.info())
                 if method == 'POST' and parts == ['api', 'state']:
-                    proj.update_state(json.loads(self.body())); return self.send(200, {'ok': True})
+                    return self.send(200, proj.update_state(json.loads(self.body())))
                 if method == 'GET' and parts == ['ref']:
                     return self.send(200, png_bytes(proj.ref), 'image/png')
                 if method == 'GET' and parts[0] == 'frame':

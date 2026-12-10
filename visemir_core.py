@@ -27,7 +27,7 @@ UA = 'visemir/1.0'
 CELL, LINE = 512, 16  # grid = 1568x1040: múltiplos de 16, direto para latente
 GRID_W, GRID_H = CELL * 3 + LINE * 2, CELL * 2 + LINE
 CC_LOW = 0.6  # abaixo disso o tracking é considerado perdido
-TRACKER_VERSION = 2  # muda quando o tracking muda de resultado: caches de track antigos são refeitos
+TRACKER_VERSION = 3  # muda quando o tracking muda de resultado: caches de track antigos são refeitos
 MOUTH_MATCH = 0.85  # semelhança mínima com a boca da referência para ancorar nela (abaixo: aberta ou coberta)
 
 
@@ -460,6 +460,7 @@ class Tracker:
     def __init__(self, ref_gray, locate, align, mouth):
         self.ref = ref_gray; roi = align
         mx0, my0, mx1, my1 = mouth; side = max(mx1 - mx0, my1 - my0)  # a boca original, onde a colagem tem de ficar
+        self.center = mouth_center(mouth)
         pad = max(3, round(0.2 * side)); self.R = max(4, round(0.5 * side))
         self.mbox = (int(mx0) - pad, int(my0) - pad, int(mx1 - mx0) + 2 * pad, int(my1 - my0) + 2 * pad)
         a, b, w, h = self.mbox; self.mtpl = _edges(ref_gray)[b:b + h, a:a + w]
@@ -596,15 +597,32 @@ def viseme_at(seq, hold, k):
     return seq[(k // max(1, hold)) % len(seq)]
 
 
+def mouth_center(box):
+    return np.array([(box[0] + box[2]) / 2, (box[1] + box[3]) / 2])
+
+
+def paste_transform(H, center, rotate=True):
+    """Como a boca vai para o frame: no ponto onde H põe o centro da boca, com o tamanho do rosto (escala uniforme,
+    a da área) e, se rotate, o giro da direção horizontal do rosto. Sem esticar nem inclinar: medido contra a boca
+    original dos vídeos, a parte não rígida da afim do tracker vinha do queixo e das mãos, não do rosto, e deformava
+    a boca colada; pelo mesmo motivo o giro sai do eixo horizontal (bochecha a bochecha), não do vertical."""
+    A = H[:2, :2]; s = np.sqrt(abs(np.linalg.det(A)))
+    th = np.arctan2(A[1, 0], A[0, 0]) if rotate else 0.0
+    L = s * np.array([[np.cos(th), -np.sin(th)], [np.sin(th), np.cos(th)]])
+    P = np.eye(3); P[:2, :2] = L; P[:2, 2] = A @ center + H[:2, 2] - L @ center
+    return P
+
+
 def track_all(get_frame, n, ref, ref_index, tracker, progress=None):
-    """Transformações ref->frame (afins, em 3x3) para todos os frames: anda para frente a partir do frame de referência
-    e depois para trás. O tracker se guia pelo rosto em volta da boca, que num giro de cabeça anda menos que a boca
+    """Transformações ref->frame da boca colada (posição, tamanho e giro do rosto; em 3x3) para todos os frames: anda
+    para frente a partir do frame de referência e depois para trás. O tracker se guia pelo rosto em volta da boca, que num giro de cabeça anda menos que a boca
     (o contorno fica atrás, a boca na frente do rosto); por isso cada transformação termina ancorada na boca original."""
-    Hs, ccs, D, ncc = [None] * n, [0.0] * n, np.zeros((n, 2)), np.zeros(n)
+    raw, Hs, ccs, D, ncc = [None] * n, [None] * n, [0.0] * n, np.zeros((n, 2)), np.zeros(n)
     ref_index = min(max(ref_index or 0, 0), n - 1)
 
     def step(i, g):
-        Hs[i], ccs[i] = tracker.update(g)
+        raw[i], ccs[i] = tracker.update(g)  # a afim fica com o tracker (previsão do próximo frame); a colagem usa a rígida
+        Hs[i] = paste_transform(raw[i], tracker.center)
         D[i], ncc[i] = tracker.mouth_offset(g, Hs[i])
         if progress: progress()
 
@@ -614,7 +632,7 @@ def track_all(get_frame, n, ref, ref_index, tracker, progress=None):
         step(i, g)
         if i == ref_index: g_ref = g
     if ref_index > 0:
-        tracker.reset(Hs[ref_index], g_ref)
+        tracker.reset(raw[ref_index], g_ref)
         for i in range(ref_index - 1, -1, -1):
             step(i, gray(get_frame(i)))
     for i, (dx, dy) in enumerate(settle_offsets(D, ncc >= MOUTH_MATCH)):

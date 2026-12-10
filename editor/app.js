@@ -58,14 +58,14 @@ function mouthM(f, name) {  // referência -> frame para a boca `name` no frame 
 async function boot() {
   I = await api('GET', '/api/info');
   [X0, Y0, S] = I.det.crop;
-  $('#setPath').textContent = I.set;
-  $('#setPath').title = I.set;
+  $('#setPath').textContent = `${I.set} · ${I.video}`;
+  $('#setPath').title = `bocas de ${I.set}, no vídeo ${I.video}`;
   status(`carregando ${I.n} frames…`);
   refImg = await loadImg('/ref');
   await Promise.all(Array.from({ length: I.n }, (_, i) => loadImg(`/frame/${i}`).then((im) => { frames[i] = im; })));
   for (const n of I.names) { tiles[n] = {}; masks[n] = {}; await loadCand(n, I.state.active[n]); }
   buildMouthList();
-  $('#seq').value = I.state.sequence; $('#hold').value = I.state.hold;
+  $('#seq').value = I.state.sequence; $('#hold').value = I.state.hold; $('#rotate').checked = I.state.rotate;
   ui.f = I.ref_frame; fitFace(); syncUI(); status('salvo');
   addEventListener('resize', () => { resize(); draw(); });
   resize(); draw();
@@ -195,15 +195,15 @@ function drawTimeline() {
 function snapshot() { return JSON.stringify({ keys: I.state.keys, offsets: I.state.offsets }); }
 function pushUndo(entry) { ui.undo.push(entry || { type: 'state', s: snapshot() }); if (ui.undo.length > 200) ui.undo.shift(); }
 let saveT;
+async function postState() {  // a resposta traz as transformações da colagem (mudam com o giro)
+  clearTimeout(saveT);
+  const r = await api('POST', '/api/state', { keys: I.state.keys, rotate: I.state.rotate, offsets: I.state.offsets,
+    active: I.state.active, sequence: I.state.sequence, hold: +I.state.hold });
+  I.H = r.H; ui.dirty = false; status('salvo');
+}
 function save() {
   ui.dirty = true; status('salvando…'); clearTimeout(saveT);
-  saveT = setTimeout(async () => {
-    try {
-      await api('POST', '/api/state', { keys: I.state.keys, offsets: I.state.offsets, active: I.state.active,
-        sequence: I.state.sequence, hold: +I.state.hold });
-      ui.dirty = false; status('salvo');
-    } catch (e) { status(`erro ao salvar: ${e.message}`, true); }
-  }, 300);
+  saveT = setTimeout(() => postState().catch((e) => status(`erro ao salvar: ${e.message}`, true)), 300);
 }
 function status(t, bad) { const s = $('#saveStatus'); s.textContent = t; s.style.color = bad ? 'var(--bad)' : ''; }
 async function undo() {
@@ -397,6 +397,10 @@ const orig = (on) => { ui.showOrig = on; $('#showOrig').classList.toggle('on', o
 $('#showOrig').addEventListener('pointerdown', () => orig(true));
 $('#showOrig').addEventListener('pointerup', () => orig(false));
 $('#showOrig').addEventListener('pointerleave', () => orig(false));
+$('#rotate').addEventListener('change', () => {
+  I.state.rotate = $('#rotate').checked; status('salvando…');
+  postState().then(draw).catch((e) => status(`erro ao salvar: ${e.message}`, true));
+});
 $('#seq').addEventListener('change', () => { I.state.sequence = $('#seq').value; save(); draw(); });
 $('#hold').addEventListener('change', () => { I.state.hold = Math.max(1, +$('#hold').value || 1); save(); draw(); });
 
@@ -419,9 +423,7 @@ $('#exportBtn').addEventListener('click', async () => {
     box.scrollIntoView({ behavior: 'smooth' }); status('exportado');
   } catch (e) { flash(`exportação falhou: ${e.message}`); } finally { busy(); }
 });
-async function flushSave() { if (!ui.dirty) return; clearTimeout(saveT);
-  await api('POST', '/api/state', { keys: I.state.keys, offsets: I.state.offsets, active: I.state.active, sequence: I.state.sequence, hold: +I.state.hold });
-  ui.dirty = false; status('salvo'); }
+async function flushSave() { if (ui.dirty) await postState(); }
 
 let busyT;
 function busy(text) {  // aviso sobre o vídeo, com o tempo decorrido (gerar uma boca leva de 40 s a alguns minutos)
