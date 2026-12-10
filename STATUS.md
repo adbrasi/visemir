@@ -9,13 +9,15 @@
 - 2026-12-09: **editor de pós-produção** (`python cli.py edit <set> --video <video>`, abre no navegador). Escolher a boca, ver no vídeo, arrastar ou digitar X/Y, keyframes da correção do tracking (em "Todas", interpolados), deslocamento fixo por boca, pincel de máscara (pintar, apagar, −1/+1 px, suavizar, máscara automática), versões de cada boca e "Gerar outra versão" (uma boca só, com ajuste opcional no pedido), desfazer, exportação Phaser 4/Godot/JSON/vídeo já com as correções. Estado em `<set>/edit.json`, versões e máscaras em `<set>/edit/`, exportações em `<set>/exports/<data>/`.
 - Prompt das bocas: boca do tamanho da original, mesmo traço e cores chapadas (sem brilho, sem dentes detalhados); U e FV redescritos. Saída em `out/hand/set2/`.
 - Vídeo da mão (`out/hand/input.mp4`): a mão perto da boca não quebra o tracking, mas sobra erro de ~6 px nos frames em que ela chega mais perto (14–18, 57–58, 99–101). Fica para corrigir com keyframes no editor.
+- Boca colada presa à boca original (2026-12-09): num giro de cabeça o contorno do rosto e o queixo andam menos que a boca, e o tracker, que se guia por eles, deixava a colagem "nadando" até 2,5 px (`keyed.webm`) e 5,8 px (vídeo da mão) atrás dela, indo e voltando com o movimento. Agora cada frame termina ancorado na boca original (achada com subpixel; onde ela abre ou é coberta, interpolado entre os vizinhos; suavização curta no tempo). Nos frames de boca fechada: 2,8 px → 0,12 px médio (mão) e 1,3 px → 0,10 px (`keyed.webm`); `demo` com movimento conhecido segue 0,14 px. Comparações em `out/hand/compare_ancora.mp4` e `out/keyed_gptimg/compare_ancora.mp4`. Tracks em cache do editor são refeitos sozinhos (`TRACKER_VERSION`).
 - Área que o modelo pode redesenhar passou a ser do tamanho da boca (2,2×), com o teto antigo: numa boca pequena a elipse fixa engolia nariz e queixo, e a versão gerada redesenhava o rosto.
 
 ## Em andamento
 - (nada)
 
 ## Próximo
-- Corrigir no editor os frames da mão em `out/hand/set2` (14–18, 57–58, 99–101) e exportar.
+- Reabrir o editor no vídeo da mão e conferir se ainda sobra algo para keyframes (o erro dos frames 14–18, 57–58, 99–101 era esse deslize, já corrigido no tracking).
+- Quando a boca original abre no vídeo (frames 0, 40, 80 do vídeo da mão), ela pode aparecer por baixo da colagem: a máscara cobre só a boca fechada da referência.
 - Saída com alfa direto no `track` quando a entrada tiver alfa (hoje o vídeo é achatado num fundo cinza e o alfa é reaplicado à mão com ffmpeg).
 - Node `Edit Grid` do ComfyUI ainda chama o modelo sem máscara (não recebe a detecção).
 

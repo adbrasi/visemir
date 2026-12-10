@@ -150,14 +150,14 @@ class Project:
         cache = self.ed / f'track_{video.stem}.json'
         if cache.is_file():
             d = json.loads(cache.read_text())
-            if d.get('video') == str(video) and len(d['H']) == self.src.n:
+            if d.get('video') == str(video) and d.get('tracker') == core.TRACKER_VERSION and len(d['H']) == self.src.n:
                 return [np.array(h) for h in d['H']], d['cc'], d['ref_frame']
         same = Path(self.meta.get('source', '')).resolve() == video
         ref_index = min(self.meta.get('ref_frame', 0) if same else 0, self.src.n - 1)
         log(f'rastreando {self.src.n} frames (uma vez; fica em {cache.name})...')
         Hs, ccs = core.track_all(lambda i: self.frames[i], self.src.n, self.ref, ref_index,
                                  core.make_tracker(self.ref, self.visemes(False), self.det))
-        cache.write_text(json.dumps({'video': str(video), 'ref_frame': ref_index,
+        cache.write_text(json.dumps({'video': str(video), 'tracker': core.TRACKER_VERSION, 'ref_frame': ref_index,
                                      'H': [h.tolist() for h in Hs], 'cc': ccs}))
         return Hs, ccs, ref_index
 

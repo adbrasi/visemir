@@ -27,6 +27,8 @@ UA = 'visemir/1.0'
 CELL, LINE = 512, 16  # grid = 1568x1040: múltiplos de 16, direto para latente
 GRID_W, GRID_H = CELL * 3 + LINE * 2, CELL * 2 + LINE
 CC_LOW = 0.6  # abaixo disso o tracking é considerado perdido
+TRACKER_VERSION = 2  # muda quando o tracking muda de resultado: caches de track antigos são refeitos
+MOUTH_MATCH = 0.85  # semelhança mínima com a boca da referência para ancorar nela (abaixo: aberta ou coberta)
 
 
 class VisemirError(Exception):
@@ -455,8 +457,12 @@ class Tracker:
     SIFT relocaliza na inicialização e quando perde (cortes, saltos). Afim e não homografia: num rosto pequeno
     e liso a perspectiva não se mede, e os 2 graus a mais derivam em cisalhamento (o quadro entorta e perde)."""
 
-    def __init__(self, ref_gray, locate, align):
+    def __init__(self, ref_gray, locate, align, mouth):
         self.ref = ref_gray; roi = align
+        mx0, my0, mx1, my1 = mouth; side = max(mx1 - mx0, my1 - my0)  # a boca original, onde a colagem tem de ficar
+        pad = max(3, round(0.2 * side)); self.R = max(4, round(0.5 * side))
+        self.mbox = (int(mx0) - pad, int(my0) - pad, int(mx1 - mx0) + 2 * pad, int(my1 - my0) + 2 * pad)
+        a, b, w, h = self.mbox; self.mtpl = _edges(ref_gray)[b:b + h, a:a + w]
         self.pts = cv2.goodFeaturesToTrack(ref_gray, 400, 0.01, 6, mask=locate)
         if self.pts is None or len(self.pts) < 8:
             raise VisemirError('a região do rosto tem poucos detalhes para rastrear')
@@ -524,12 +530,42 @@ class Tracker:
         self.reset(H, g)
         return H, cc
 
+    def mouth_offset(self, g, H):
+        """Onde a boca original está neste frame, relativa a onde H a põe (px da referência, subpixel), e a
+        semelhança com a boca da referência (baixa quando ela abriu ou algo a cobre)."""
+        a, b, w, h = self.mbox; R = self.R
+        M = (H @ np.array([[1, 0, a - R], [0, 1, b - R], [0, 0, 1]], np.float64))[:2]
+        win = cv2.warpAffine(g, M, (w + 2 * R, h + 2 * R), flags=cv2.INTER_CUBIC | cv2.WARP_INVERSE_MAP)
+        res = cv2.matchTemplate(_edges(win), self.mtpl, cv2.TM_CCORR_NORMED)
+        _, ncc, _, (x, y) = cv2.minMaxLoc(res)
+        sub = lambda l, c, r: 0.5 * (l - r) / (l - 2 * c + r) if l - 2 * c + r < 0 else 0.0
+        dx = sub(res[y, x - 1], res[y, x], res[y, x + 1]) if 0 < x < res.shape[1] - 1 else 0.0
+        dy = sub(res[y - 1, x], res[y, x], res[y + 1, x]) if 0 < y < res.shape[0] - 1 else 0.0
+        return np.array([x + dx - R, y + dy - R]), float(ncc)
+
+
+def _edges(g):
+    g = g.astype(np.float32)
+    return cv2.GaussianBlur(cv2.magnitude(cv2.Sobel(g, cv2.CV_32F, 1, 0), cv2.Sobel(g, cv2.CV_32F, 0, 1)), (0, 0), 0.8)
+
+
+def settle_offsets(D, ok, sigma=1.0):
+    """Deslocamentos por frame só onde a boca original foi achada; nos outros, interpolados entre os vizinhos;
+    depois uma suavização curta no tempo, que tira o ruído de subpixel sem atrasar o movimento."""
+    D = np.asarray(D, np.float64); n = len(D); ok = np.asarray(ok, bool)
+    if not ok.any():
+        return np.zeros((n, 2))
+    t = np.arange(n); F = np.stack([np.interp(t, t[ok], D[ok, c]) for c in range(2)], 1)
+    r = max(1, int(3 * sigma)); k = np.exp(-0.5 * (np.arange(-r, r + 1) / sigma) ** 2); k /= k.sum()
+    P = np.pad(F, ((r, r), (0, 0)), mode='edge')
+    return np.stack([np.convolve(P[:, c], k, mode='valid') for c in range(2)], 1)
+
 
 def gray(rgb): return cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
 
 
 def make_tracker(ref, visemes, det):
-    return Tracker(gray(ref), *track_rois(det, [v['mask'] for v in visemes], ref.shape))
+    return Tracker(gray(ref), *track_rois(det, [v['mask'] for v in visemes], ref.shape), det['mouth'])
 
 
 def init_H(frame, ref):
@@ -561,20 +597,28 @@ def viseme_at(seq, hold, k):
 
 
 def track_all(get_frame, n, ref, ref_index, tracker, progress=None):
-    """Transformações ref->frame (afins, em 3x3) para todos os frames: anda para frente a partir do frame de referência e depois para trás."""
-    Hs, ccs = [None] * n, [0.0] * n
+    """Transformações ref->frame (afins, em 3x3) para todos os frames: anda para frente a partir do frame de referência
+    e depois para trás. O tracker se guia pelo rosto em volta da boca, que num giro de cabeça anda menos que a boca
+    (o contorno fica atrás, a boca na frente do rosto); por isso cada transformação termina ancorada na boca original."""
+    Hs, ccs, D, ncc = [None] * n, [0.0] * n, np.zeros((n, 2)), np.zeros(n)
     ref_index = min(max(ref_index or 0, 0), n - 1)
+
+    def step(i, g):
+        Hs[i], ccs[i] = tracker.update(g)
+        D[i], ncc[i] = tracker.mouth_offset(g, Hs[i])
+        if progress: progress()
+
     fr = get_frame(ref_index); tracker.reset(init_H(fr, ref))
     for i in range(ref_index, n):
         g = gray(get_frame(i) if i != ref_index else fr)
-        Hs[i], ccs[i] = tracker.update(g)
+        step(i, g)
         if i == ref_index: g_ref = g
-        if progress: progress()
     if ref_index > 0:
         tracker.reset(Hs[ref_index], g_ref)
         for i in range(ref_index - 1, -1, -1):
-            Hs[i], ccs[i] = tracker.update(gray(get_frame(i)))
-            if progress: progress()
+            step(i, gray(get_frame(i)))
+    for i, (dx, dy) in enumerate(settle_offsets(D, ncc >= MOUTH_MATCH)):
+        Hs[i] = Hs[i] @ np.array([[1, 0, dx], [0, 1, dy], [0, 0, 1.0]])
     return Hs, ccs
 
 
